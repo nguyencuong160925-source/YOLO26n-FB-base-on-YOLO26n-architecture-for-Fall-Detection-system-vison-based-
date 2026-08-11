@@ -14,7 +14,7 @@ STATUS_COLOR = {
     "FALL": (0, 0, 255),
 }
 DEFAULT_COLOR = (0, 255, 0)
-
+ 
 
 class PoseDetectionSystem:
     def __init__(self):
