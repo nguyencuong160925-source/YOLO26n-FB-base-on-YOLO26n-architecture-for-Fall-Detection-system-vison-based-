@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Dashboard</title>
+    <style>
+      body{font-family:Arial,Helvetica,sans-serif;margin:16px}
+      #video{max-width:100%;height:auto;border:1px solid #ccc}
+
+      #model-info{margin:12px 0;padding:12px;border:1px solid #ddd;border-radius:8px;max-width:480px;font-size:14px}
+      #model-info b{color:#2e7d32}
+
+      #model-switch{margin-top:10px;display:flex;align-items:center;gap:8px}
+      #model-select{padding:4px 8px;font-size:14px}
+      #model-switch-status{font-size:13px;color:#666}
+      #model-switch-status.error{color:#c62828}
+    </style>
+  </head>
+  <body>
+    <h1>Fall Detection Dashboard</h1>
+    <p id="status">Loading status...</p>
+
+    <div id="model-info">
+      Model xử lý: <b id="model-name">-</b>
+      <div id="model-switch">
+        <label for="model-select">Đổi model:</label>
+        <select id="model-select" disabled>
+          <option>Đang tải...</option>
+        </select>
+        <span id="model-switch-status"></span>
+      </div>
+    </div>
+
+    <h2>Live Camera</h2>
+    <img id="video" src="/video_feed" alt="Live video feed" />
+
+    <h2>Last Events</h2>
+    <ul id="events"></ul>
+
+    <script>
+      let switching = false; // đang gọi /switch_model -> tạm dừng auto-refresh ghi đè dropdown
+
+      function renderModelSelect(modelsStatus){
+        const select = document.getElementById('model-select');
+        if (switching) return; // tránh việc loadStatus() định kỳ đè lựa chọn khi đang chờ đổi model
+        const models = (modelsStatus && modelsStatus.models) || [];
+        select.innerHTML = '';
+        models.forEach(m=>{
+          const opt = document.createElement('option');
+          opt.value = m.key;
+          opt.textContent = m.name + (m.role ? ' — ' + m.role : '');
+          if (m.active) opt.selected = true;
+          select.appendChild(opt);
+        });
+        select.disabled = models.length === 0;
+      }
+
+      async function loadStatus(){
+        try{
+          const res = await fetch('/status');
+          const data = await res.json();
+          const ms = data.model_status || {};
+          document.getElementById('status').textContent = 'Đang giám sát...';
+          document.getElementById('model-name').textContent =
+            (ms.models && ms.models.pose_model) || '-';
+          renderModelSelect(ms.models_status);
+
+          const events = data.events || [];
+          const ul = document.getElementById('events');
+          ul.innerHTML = '';
+          events.slice(0, 10).forEach(e=>{
+            const li = document.createElement('li');
+            li.textContent = (e.time || '') + ' — ' + (e.type || '') + ': ' + (e.description || '');
+            ul.appendChild(li);
+          });
+        }catch(e){
+          document.getElementById('status').textContent = 'Error loading status';
+        }
+      }
+
+      async function switchModel(key){
+        const select = document.getElementById('model-select');
+        const statusEl = document.getElementById('model-switch-status');
+        switching = true;
+        select.disabled = true;
+        statusEl.classList.remove('error');
+        statusEl.textContent = 'Đang đổi model, vui lòng chờ vài giây...';
+        try{
+          const res = await fetch('/switch_model', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({model: key}),
+          });
+          const data = await res.json();
+          if (data.success){
+            statusEl.textContent = 'Đã đổi model thành công.';
+          } else {
+            statusEl.classList.add('error');
+            statusEl.textContent = 'Lỗi: ' + (data.error || 'không rõ nguyên nhân');
+          }
+        }catch(e){
+          statusEl.classList.add('error');
+          statusEl.textContent = 'Lỗi kết nối khi đổi model.';
+        }finally{
+          switching = false;
+          select.disabled = false;
+          await loadStatus(); // đồng bộ lại dropdown + tên model theo trạng thái thật trên server
+        }
+      }
+
+      document.getElementById('model-select').addEventListener('change', (e)=>{
+        switchModel(e.target.value);
+      });
+
+      loadStatus();
+      setInterval(()=>{ if (!switching) loadStatus(); }, 3000);
+    </script>
+  </body>
+</html>
