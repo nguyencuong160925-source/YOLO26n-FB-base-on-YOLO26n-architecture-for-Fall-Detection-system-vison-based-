@@ -13,8 +13,13 @@
 
       #model-switch{margin-top:10px;display:flex;align-items:center;gap:8px}
       #model-select{padding:4px 8px;font-size:14px}
-      #model-switch-status{font-size:13px;color:#666}
-      #model-switch-status.error{color:#c62828}
+      .settings-status{font-size:13px;color:#666}
+      .settings-status.error{color:#c62828}
+      #confidence-settings{margin:12px 0 0;padding:8px;border:1px solid #ddd;border-radius:6px}
+      .confidence-row{display:grid;grid-template-columns:82px minmax(0,1fr) 40px;gap:8px;align-items:center}
+      .confidence-row input{width:100%;margin:0}
+      .confidence-row output{text-align:right;font-variant-numeric:tabular-nums}
+      #confidence-status{margin:6px 0 0;min-height:1em}
     </style>
   </head>
   <body>
@@ -28,8 +33,20 @@
         <select id="model-select" disabled>
           <option>Đang tải...</option>
         </select>
-        <span id="model-switch-status"></span>
+        <span id="model-switch-status" class="settings-status" role="status"></span>
       </div>
+      <fieldset id="confidence-settings" disabled>
+        <legend>Ngưỡng confidence</legend>
+        <div id="confidence-rows"></div>
+        <template id="confidence-row">
+          <div class="confidence-row">
+            <label></label>
+            <input type="range" min="{{ min_confidence }}" max="{{ max_confidence }}" step="1">
+            <output></output>
+          </div>
+        </template>
+      </fieldset>
+      <p id="confidence-status" class="settings-status" role="status"></p>
     </div>
 
     <h2>Live Camera</h2>
@@ -39,32 +56,83 @@
     <ul id="events"></ul>
 
     <script>
-      let switching = false; // đang gọi /switch_model -> tạm dừng auto-refresh ghi đè dropdown
+      const modelSelect = document.getElementById('model-select');
+      const confidenceSettings = document.getElementById('confidence-settings');
+      const confidenceRows = document.getElementById('confidence-rows');
+      const confidenceRowTemplate = document.getElementById('confidence-row');
+      const modelStatus = document.getElementById('model-switch-status');
+      const confidenceStatus = document.getElementById('confidence-status');
+      let activeModel = null;
+      let savingSettings = false;
+      let statusRequest = 0;
 
-      function renderModelSelect(modelsStatus){
-        const select = document.getElementById('model-select');
-        if (switching) return; // tránh việc loadStatus() định kỳ đè lựa chọn khi đang chờ đổi model
-        const models = (modelsStatus && modelsStatus.models) || [];
-        select.innerHTML = '';
+      function createConfidenceRow(label){
+        const row = confidenceRowTemplate.content.firstElementChild.cloneNode(true);
+        const caption = row.querySelector('label');
+        const input = row.querySelector('input');
+        const output = row.querySelector('output');
+        input.id = 'confidence-' + encodeURIComponent(label);
+        input.dataset.label = label;
+        caption.htmlFor = input.id;
+        caption.textContent = label;
+        output.setAttribute('for', input.id);
+
+        input.addEventListener('input', ()=>{
+          output.value = input.value + '%';
+        });
+        input.addEventListener('change', ()=>{
+          saveSetting('/confidence', {
+            model: activeModel,
+            label,
+            percent: input.valueAsNumber,
+          }, confidenceStatus, 'Đang cập nhật...', 'Đã áp dụng.');
+        });
+        return row;
+      }
+
+      function renderSettings(modelsStatus, force){
+        const models = modelsStatus.models || [];
+        const changedModel = activeModel !== modelsStatus.active;
+        activeModel = modelsStatus.active;
+        modelSelect.innerHTML = '';
         models.forEach(m=>{
           const opt = document.createElement('option');
           opt.value = m.key;
           opt.textContent = m.name + (m.role ? ' — ' + m.role : '');
           if (m.active) opt.selected = true;
-          select.appendChild(opt);
+          modelSelect.appendChild(opt);
         });
-        select.disabled = models.length === 0;
+        modelSelect.disabled = models.length === 0;
+
+        const thresholds = modelsStatus.confidence_thresholds;
+        confidenceSettings.disabled = !thresholds;
+        if (!thresholds) return;
+        const labels = Object.keys(thresholds);
+        const inputs = Array.from(confidenceRows.querySelectorAll('input'));
+        if (inputs.length !== labels.length || inputs.some((input, i)=>input.dataset.label !== labels[i])){
+          confidenceRows.replaceChildren(...labels.map(createConfidenceRow));
+        }
+        confidenceRows.querySelectorAll('input').forEach(input=>{
+          if (force || changedModel || input !== document.activeElement){
+            input.value = thresholds[input.dataset.label];
+            input.nextElementSibling.value = input.value + '%';
+          }
+        });
+        if (changedModel) confidenceStatus.textContent = '';
       }
 
-      async function loadStatus(){
+      async function loadStatus(force = false){
+        if (savingSettings && !force) return;
+        const requestId = ++statusRequest;
         try{
           const res = await fetch('/status');
           const data = await res.json();
+          if (requestId !== statusRequest) return;
           const ms = data.model_status || {};
           document.getElementById('status').textContent = 'Đang giám sát...';
           document.getElementById('model-name').textContent =
             (ms.models && ms.models.pose_model) || '-';
-          renderModelSelect(ms.models_status);
+          renderSettings(ms.models_status || {}, force);
 
           const events = data.events || [];
           const ul = document.getElementById('events');
@@ -75,46 +143,54 @@
             ul.appendChild(li);
           });
         }catch(e){
-          document.getElementById('status').textContent = 'Error loading status';
+          if (requestId === statusRequest){
+            document.getElementById('status').textContent = 'Error loading status';
+          }
         }
       }
 
-      async function switchModel(key){
-        const select = document.getElementById('model-select');
-        const statusEl = document.getElementById('model-switch-status');
-        switching = true;
-        select.disabled = true;
+      async function saveSetting(url, payload, statusEl, pendingMessage, successMessage){
+        if (savingSettings || !activeModel) return;
+        const focusedControl = document.activeElement;
+        savingSettings = true;
+        statusRequest++;
+        modelSelect.disabled = true;
+        confidenceSettings.disabled = true;
         statusEl.classList.remove('error');
-        statusEl.textContent = 'Đang đổi model, vui lòng chờ vài giây...';
+        statusEl.textContent = pendingMessage;
         try{
-          const res = await fetch('/switch_model', {
+          const res = await fetch(url, {
             method: 'POST',
             headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({model: key}),
+            body: JSON.stringify(payload),
           });
           const data = await res.json();
           if (data.success){
-            statusEl.textContent = 'Đã đổi model thành công.';
+            statusEl.textContent = successMessage;
           } else {
             statusEl.classList.add('error');
             statusEl.textContent = 'Lỗi: ' + (data.error || 'không rõ nguyên nhân');
           }
         }catch(e){
           statusEl.classList.add('error');
-          statusEl.textContent = 'Lỗi kết nối khi đổi model.';
+          statusEl.textContent = 'Lỗi kết nối khi cập nhật.';
         }finally{
-          switching = false;
-          select.disabled = false;
-          await loadStatus(); // đồng bộ lại dropdown + tên model theo trạng thái thật trên server
+          await loadStatus(true);
+          savingSettings = false;
+          if (document.activeElement === document.body &&
+              (focusedControl === modelSelect || confidenceSettings.contains(focusedControl))){
+            focusedControl.focus();
+          }
         }
       }
 
-      document.getElementById('model-select').addEventListener('change', (e)=>{
-        switchModel(e.target.value);
+      modelSelect.addEventListener('change', (event)=>{
+        saveSetting('/switch_model', {model: event.target.value}, modelStatus,
+                    'Đang đổi model...', 'Đã đổi model.');
       });
 
       loadStatus();
-      setInterval(()=>{ if (!switching) loadStatus(); }, 3000);
+      setInterval(loadStatus, 3000);
     </script>
   </body>
 </html>

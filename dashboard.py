@@ -1,5 +1,7 @@
 from flask import render_template, Response, jsonify, request
 
+import config
+
 
 def _model_status_payload(system):
     """Tổng hợp trạng thái model hiện tại từ đối tượng `system` (đọc trực
@@ -24,9 +26,8 @@ def register_dashboard_routes(app, generate_frames, system):
         """Render giao diện Web chính của Dashboard."""
         return render_template(
             "dashboard.html",
-            models=system.model_info,
-            models_status=system.models_status(),
-            model_status=_model_status_payload(system),
+            min_confidence=config.MIN_CONFIDENCE_PERCENT,
+            max_confidence=config.MAX_CONFIDENCE_PERCENT,
         )
 
     @app.route("/video_feed")
@@ -49,6 +50,17 @@ def register_dashboard_routes(app, generate_frames, system):
         """API riêng cho ô 'Model AI đang xử lý' trên Dashboard: liệt kê
         model hiện tại và trạng thái active của nó."""
         return jsonify(system.models_status())
+
+    @app.post("/confidence")
+    def set_confidence():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify(success=False, error="Dữ liệu confidence không hợp lệ."), 400
+        try:
+            system.set_confidence_threshold(data.get("model"), data.get("label"), data.get("percent"))
+        except ValueError as exc:
+            return jsonify(success=False, error=str(exc)), 400
+        return jsonify(success=True)
 
     @app.route("/switch_model", methods=["POST"])
     def switch_model():

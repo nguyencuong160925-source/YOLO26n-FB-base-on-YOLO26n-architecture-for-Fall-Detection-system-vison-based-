@@ -5,14 +5,16 @@ from __future__ import annotations
 
 import os
 import threading
-from dataclasses import dataclass
-from typing import List, Optional, Tuple
+import time
+from typing import List, Tuple
 
 import numpy as np
 import torch
 from ultralytics import YOLO
+from ultralytics.engine.results import Boxes
 
 import config
+from tracking import DETECTION_CONFIDENCE_FLOOR, PersonDetection, PersonTracker
 
 
 def pick_device(model_path: str) -> Tuple[str, bool]:
@@ -35,33 +37,19 @@ def pick_device(model_path: str) -> Tuple[str, bool]:
     return "cpu", False
 
 
-@dataclass
-class PersonDetection:
-    """Kết quả phân loại 1 người trong frame."""
-    bbox: Tuple[float, float, float, float]
-    status: str
-    conf: float
-    # YOLO26n-FB.pt không xuất keypoint -> luôn None; camera_engine tự fallback
-    # dùng tâm bbox để theo dõi bất động (immobile).
-    keypoints: Optional[np.ndarray] = None
-
-
 class CustomPoseModel:
-    """Class dùng chung cho mọi model trong `config.MODEL_REGISTRY` - model
-    tự trả thẳng nhãn lớp (fall/sitting/standing), KHÔNG dùng 17 keypoint."""
+    """Đọc khung và nhãn tư thế từ model trong `config.MODEL_REGISTRY`."""
 
     model_type = "custom"
 
-    def __init__(self, model_path: str, imgsz: int, iou: float, conf: float,
-                 label_map: dict):
+    def __init__(self, model_path: str, imgsz: int, iou: float, label_map: dict):
         self.model_path = model_path
         self.imgsz = imgsz
         self.iou = iou
-        self.conf = conf
-        self.label_map = label_map
+        self.person_tracker = PersonTracker()
         if not os.path.exists(model_path):
             print(f"[WARN] CustomPoseModel: model path không tồn tại: {model_path}")
-        print(f"[INFO] Đang load model (YOLO26n-FB.pt): {model_path}")
+        print(f"[INFO] Đang load model: {model_path}")
         # task="pose" chỉ định rõ ràng, KHÔNG để ultralytics tự đoán: khi
         # export sang OpenVINO, ultralytics có thể đọc sai task từ metadata
         # và mặc định "assuming task=detect", khiến việc parse output sai
@@ -70,6 +58,10 @@ class CustomPoseModel:
         self.device, self.half = pick_device(model_path)
         self.quantize = 16 if self.half else 32
         self._warm_up()
+        self.labels = {
+            index: label_map.get(name, name.upper())
+            for index, name in self.model.names.items()
+        }
         print(f"[INFO] Model sẵn sàng. device={self.device} half={self.half}")
 
     def _warm_up(self):
@@ -77,29 +69,17 @@ class CustomPoseModel:
         self.model(dummy, imgsz=self.imgsz, device=self.device,
                     quantize=self.quantize, verbose=False)
 
-    def infer(self, frame: np.ndarray) -> List[PersonDetection]:
+    def infer(self, frame: np.ndarray, thresholds: dict, timestamp: float) -> List[PersonDetection]:
         results = self.model(
-            source=frame, conf=self.conf, iou=self.iou, imgsz=self.imgsz,
+            source=frame, conf=DETECTION_CONFIDENCE_FLOOR, iou=self.iou, imgsz=self.imgsz,
             device=self.device, quantize=self.quantize, verbose=False,
         )
-        detections: List[PersonDetection] = []
-        if not results or results[0].boxes is None or len(results[0].boxes) == 0:
-            return detections
-
-        boxes_xyxy = results[0].boxes.xyxy.cpu().numpy()
-        confs = results[0].boxes.conf.cpu().numpy()
-        classes = results[0].boxes.cls.cpu().numpy().astype(int)
-
-        for box, conf_val, cls_idx in zip(boxes_xyxy, confs, classes):
-            cls_name = self.model.names[cls_idx]
-            # Không fallback "UNKNOWN": nếu tên class không có trong
-            # label_map của model, vẫn hiện thẳng tên class gốc mà model
-            # trả về (viết hoa) thay vì che bằng UNKNOWN.
-            status = self.label_map.get(cls_name, cls_name.upper())
-            detections.append(PersonDetection(
-                bbox=tuple(box), status=status, conf=float(conf_val), keypoints=None,
-            ))
-        return detections
+        boxes = results[0].boxes if results else None
+        observations = (
+            boxes.cpu().numpy() if boxes is not None
+            else Boxes(np.empty((0, 6), dtype=np.float32), frame.shape[:2])
+        )
+        return self.person_tracker.update(observations, timestamp, self.labels, thresholds)
 
 
 class PoseModelManager:
@@ -116,16 +96,23 @@ class PoseModelManager:
 
     def __init__(self):
         self._lock = threading.RLock()
+        self.confidence_thresholds = {}
         self.active_key = config.DEFAULT_MODEL_KEY
         self.model = self._load_model(self.active_key)
 
-    @staticmethod
-    def _load_model(key: str) -> CustomPoseModel:
+    def _load_model(self, key: str) -> CustomPoseModel:
         cfg = config.MODEL_REGISTRY[key]
-        return CustomPoseModel(
+        model = CustomPoseModel(
             model_path=cfg["path"], imgsz=cfg["imgsz"], iou=cfg["iou"],
-            conf=cfg["conf"], label_map=cfg["label_map"],
+            label_map=cfg["label_map"],
         )
+        default = round(100 * cfg["conf"])
+        default = max(config.MIN_CONFIDENCE_PERCENT, min(config.MAX_CONFIDENCE_PERCENT, default))
+        previous = self.confidence_thresholds.get(key, {})
+        self.confidence_thresholds[key] = {
+            label: previous.get(label, default) for label in model.labels.values()
+        }
+        return model
 
     @property
     def model_path(self) -> str:
@@ -146,8 +133,10 @@ class PoseModelManager:
         active) để Dashboard vẽ dropdown chọn model."""
         with self._lock:
             active_key = self.active_key
+            confidence = self.confidence_thresholds[active_key].copy()
         return {
             "active": active_key,
+            "confidence_thresholds": confidence,
             "models": [
                 {
                     "key": key,
@@ -195,10 +184,30 @@ class PoseModelManager:
             print(f"[INFO] Đã chuyển sang model: {key}")
             return self.model_info
 
-    def infer(self, frame: np.ndarray) -> List[PersonDetection]:
+    def set_confidence_threshold(self, key: str, label: str, percent: int) -> None:
+        if not isinstance(key, str) or key not in config.MODEL_REGISTRY:
+            raise ValueError("Model không hợp lệ.")
+        if type(percent) is not int or not config.MIN_CONFIDENCE_PERCENT <= percent <= config.MAX_CONFIDENCE_PERCENT:
+            raise ValueError(f"Confidence phải là số nguyên từ {config.MIN_CONFIDENCE_PERCENT} đến {config.MAX_CONFIDENCE_PERCENT}%.")
         with self._lock:
-            model = self.model
-        if model is None:
-            # Đang trong lúc chuyển model (khoảng vài giây) -> bỏ qua frame.
-            return []
-        return model.infer(frame)
+            thresholds = self.confidence_thresholds.get(key, {})
+            if not isinstance(label, str) or label not in thresholds:
+                raise ValueError("Nhãn trạng thái không có trong model này.")
+            thresholds[label] = percent
+
+    def reset_tracking(self) -> None:
+        with self._lock:
+            if self.model is not None:
+                self.model.person_tracker.reset()
+
+    def infer(self, frame: np.ndarray, timestamp: float | None = None) -> List[PersonDetection]:
+        if timestamp is None:
+            timestamp = time.monotonic()
+        with self._lock:
+            if self.model is None:
+                return []
+            thresholds = {
+                label: percent / 100
+                for label, percent in self.confidence_thresholds[self.active_key].items()
+            }
+            return self.model.infer(frame, thresholds, timestamp)

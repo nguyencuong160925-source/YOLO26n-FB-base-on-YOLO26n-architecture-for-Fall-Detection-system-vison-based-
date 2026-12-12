@@ -1,5 +1,6 @@
 # File: camera_engine.py
 
+import sys
 import threading
 import time
 
@@ -14,7 +15,7 @@ STATUS_COLOR = {
     "FALL": (0, 0, 255),
 }
 DEFAULT_COLOR = (0, 255, 0)
- 
+PENDING_COLOR = (192, 192, 192)
 
 class PoseDetectionSystem:
     def __init__(self):
@@ -22,7 +23,7 @@ class PoseDetectionSystem:
         self.pose_manager = PoseModelManager()
 
         # --- Frame pipeline (2 thread) ---
-        self.raw_frame = None
+        self.latest_capture = None
         self.raw_frame_lock = threading.Lock()
         self.current_frame = None
         self.processing_fps = 0.0
@@ -43,17 +44,16 @@ class PoseDetectionSystem:
         return self.pose_manager.models_status()
 
     def switch_model(self, key: str) -> dict:
-        """Đổi model AI đang xử lý. `pose_manager.switch_model()` đã tự
-        khoá lock nên không ảnh hưởng tới `_process_loop` đang chạy song
-        song ở thread khác — frame trong lúc đổi model sẽ tạm thời bị bỏ
-        qua (xem `PoseModelManager.infer`) thay vì làm crash hệ thống."""
         return self.pose_manager.switch_model(key)
+
+    def set_confidence_threshold(self, key: str, label: str, percent: int) -> None:
+        self.pose_manager.set_confidence_threshold(key, label, percent)
 
     # ==================================================================
     # Pose pipeline + vẽ frame
     # ==================================================================
-    def process_frame(self, frame):
-        detections = self.pose_manager.infer(frame)
+    def process_frame(self, frame, timestamp=None):
+        detections = self.pose_manager.infer(frame, timestamp)
         for det in detections:
             self._draw_detection(frame, det)
         return frame
@@ -61,16 +61,20 @@ class PoseDetectionSystem:
     @staticmethod
     def _draw_detection(frame, det: PersonDetection) -> None:
         x1, y1, x2, y2 = (int(v) for v in det.bbox)
-        color = STATUS_COLOR.get(det.status, DEFAULT_COLOR)
+        color = PENDING_COLOR if det.status is None else STATUS_COLOR.get(det.status, DEFAULT_COLOR)
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-        label = f"{det.status} {det.conf * 100:.0f}%"
-        cv2.putText(frame, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
+        label = f"#{det.track_id}" if det.track_id is not None else ""
+        if det.status is not None:
+            label = f"{label} {det.status}".strip()
+        if det.conf is not None:
+            label += f" {det.conf * 100:.0f}%"
+        cv2.putText(frame, label, (x1, max(20, y1 - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
 
     # ==================================================================
     # Threads: đọc camera / chạy AI
     # ==================================================================
-    def _open_camera(self) -> cv2.VideoCapture:
-        cap = cv2.VideoCapture(config.CAMERA_INDEX)
+    def _open_camera(self, backend=cv2.CAP_ANY) -> cv2.VideoCapture:
+        cap = cv2.VideoCapture(config.CAMERA_INDEX, backend)
         # QUAN TRỌNG: nhiều webcam USB mặc định trả ảnh thô YUYV ở 720p,
         # băng thông USB không đủ nên driver tự hạ FPS -> nguyên nhân
         # "giật/lag" phổ biến nhất, không liên quan gì tới tốc độ AI. Ép
@@ -87,10 +91,11 @@ class PoseDetectionSystem:
 
     def _camera_loop(self):
         """Thread NÀY chỉ làm 1 việc: đọc camera càng nhanh càng tốt và
-        luôn ghi đè vào self.raw_frame. Không chạy bất kỳ model AI nào ở
+        luôn ghi đè vào self.latest_capture. Không chạy bất kỳ model AI nào ở
         đây, nên tốc độ đọc camera không bao giờ bị chậm lại bởi AI."""
         print(f"Bắt đầu luồng Camera chạy ngầm (Index: {config.CAMERA_INDEX})...")
-        cap = self._open_camera()
+        backend = cv2.CAP_ANY
+        cap = self._open_camera(backend)
         if not cap.isOpened():
             print("LỖI: Không thể kết nối webcam!")
             return
@@ -101,20 +106,26 @@ class PoseDetectionSystem:
         print(f"[INFO] Camera thực tế: {actual_w:.0f}x{actual_h:.0f} @ {actual_fps:.1f}fps "
               f"(yêu cầu: {config.CAM_WIDTH}x{config.CAM_HEIGHT} @ {config.CAM_FPS}fps)")
 
+        camera_session = 0
         while True:
             success, frame = cap.read()
             if not success:
                 print(f"Mất kết nối webcam, thử lại sau {config.CAM_RECONNECT_DELAY}s...")
+                camera_session += 1
+                with self.raw_frame_lock:
+                    self.latest_capture = None
                 cap.release()
                 time.sleep(config.CAM_RECONNECT_DELAY)
-                cap = self._open_camera()
+                if sys.platform == "win32":
+                    backend = cv2.CAP_DSHOW if backend == cv2.CAP_ANY else cv2.CAP_ANY
+                cap = self._open_camera(backend)
                 continue
 
             # Luôn ghi đè frame mới nhất, KHÔNG xếp hàng đợi -> nếu luồng
             # xử lý AI đang chậm, các frame cũ tự động bị bỏ qua thay vì bị
             # dồn lại, tránh hiện tượng giật/lag do "đuổi theo" quá khứ.
             with self.raw_frame_lock:
-                self.raw_frame = frame
+                self.latest_capture = (frame, time.monotonic(), camera_session)
 
     def _process_loop(self):
         """Thread NÀY liên tục lấy frame mới nhất hiện có (raw_frame) và
@@ -122,16 +133,23 @@ class PoseDetectionSystem:
         bớt frame, không ảnh hưởng tới việc camera có bị "đơ" hay không."""
         last_fps_time = time.monotonic()
         frame_count = 0
+        last_capture = None
+        last_session = 0
 
         while True:
             with self.raw_frame_lock:
-                frame = None if self.raw_frame is None else self.raw_frame.copy()
+                capture = self.latest_capture
 
-            if frame is None:
+            if capture is None or capture is last_capture:
                 time.sleep(0.01)
                 continue
 
-            self.current_frame = self.process_frame(frame)
+            last_capture = capture
+            frame, timestamp, camera_session = capture
+            if camera_session != last_session:
+                self.pose_manager.reset_tracking()
+                last_session = camera_session
+            self.current_frame = self.process_frame(frame.copy(), timestamp)
 
             frame_count += 1
             now = time.monotonic()

@@ -1,0 +1,7 @@
+flask
+lap>=0.5.12
+numpy
+opencv-python
+python-dotenv
+torch
+ultralytics>=8.4.234

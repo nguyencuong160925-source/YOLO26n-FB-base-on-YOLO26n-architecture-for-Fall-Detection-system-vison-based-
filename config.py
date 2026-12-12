@@ -31,24 +31,25 @@ CAM_RECONNECT_DELAY = float(os.getenv("CAM_RECONNECT_DELAY", "2"))
 # 1 model được load vào bộ nhớ tại 1 thời điểm (đổi model = unload model
 # cũ rồi load model mới, tốn vài giây nhưng đỡ tốn RAM/VRAM).
 #
-# Cả 2 model đều tự trả thẳng NHÃN LỚP (fall/sitting/standing) ở đầu ra
-# detect, KHÔNG dùng 17 keypoint COCO.
+# Lấy nhãn lớp từ model đã tải để hiển thị các ngưỡng trên dashboard.
 # =====================================================================
+
+MIN_CONFIDENCE_PERCENT = 25
+MAX_CONFIDENCE_PERCENT = 95
 
 # ---- Model 1: YOLO26n-FB.pt (train dựa trên YOLO26) ----
 CUSTOM_MODEL_PATH = _abs_path(os.getenv("CUSTOM_MODEL_PATH", "models/YOLO26n-FB.pt"))
 CUSTOM_MODEL_IMGSZ = int(os.getenv("CUSTOM_MODEL_IMGSZ", "640"))
 CUSTOM_MODEL_IOU = float(os.getenv("CUSTOM_MODEL_IOU", "0.45"))
 CUSTOM_MODEL_CONF = float(os.getenv("CUSTOM_MODEL_CONF", "0.35"))
-CUSTOM_MODEL_LABEL_MAP = {"fall": "FALL", "sitting": "SITTING", "standing": "STANDING"}
+CUSTOM_MODEL_LABEL_MAP = {"bending": "BENDING", "fall": "FALL", "standing": "STANDING"}
 
 # ---- Model 2: YOLOv8n-FB.pt ----
 FB_MODEL_PATH = _abs_path(os.getenv("FB_MODEL_PATH", "models/YOLOv8n-FB.pt"))
 FB_MODEL_IMGSZ = int(os.getenv("FB_MODEL_IMGSZ", "640"))
 FB_MODEL_IOU = float(os.getenv("FB_MODEL_IOU", "0.45"))
 FB_MODEL_CONF = float(os.getenv("FB_MODEL_CONF", "0.35"))
-# TODO: chỉnh lại nếu nhãn gốc của YOLOv8n-FB khác với YOLO26n-FB.pt
-FB_MODEL_LABEL_MAP = {"fall": "FALL", "sitting": "SITTING", "standing": "STANDING"}
+FB_MODEL_LABEL_MAP = {"bending": "BENDING", "fall": "FALL", "standing": "STANDING"}
 
 # ---- Registry: key dùng để chọn model qua API /switch_model ----
 MODEL_REGISTRY = {
